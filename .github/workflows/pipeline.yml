@@ -1,0 +1,114 @@
+# Single entry point. Every other workflow here is reusable and gets called
+# from this file, so the whole order is visible in one place.
+#
+# Same shape as the application repos: trunk-based, `main` never pushed to
+# directly, assessment per environment on the PR, and a gated deploy.
+#
+#   pull_request      ->  quality -> assess(dev,qa,prod) -> report
+#   merge_group       ->  quality -> assess(dev,qa,prod)
+#   push to main      ->  quality -> deploy dev
+#   workflow_dispatch ->  quality -> deploy qa | prod
+#
+# The one difference from wallet-infra is inside terraform-apply.yml: a step
+# that runs the bootstrap script before `terraform init`, because the state
+# bucket is not a Terraform resource here.
+#
+# ---------------------------------------------------------------------------
+#  The first apply of a new account cannot run here
+# ---------------------------------------------------------------------------
+# This repository creates the OIDC provider and the roles this workflow
+# assumes. On a new account neither exists, so there is nothing to assume and
+# no amount of YAML fixes it. See the README: the first apply is manual, and
+# from then on this pipeline maintains what it created.
+#
+# No `paths:` filter on purpose: a filtered workflow never reports its check,
+# and a required check that never reports blocks the merge forever.
+name: pipeline
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Account to deploy
+        required: true
+        default: qa
+        type: choice
+        options: [dev, qa, prod]
+
+permissions:
+  contents: read
+  id-token: write          # OIDC towards AWS: no keys stored in secrets
+  pull-requests: write     # the trust table is commented on the PR
+  security-events: write   # checkov uploads SARIF
+
+concurrency:
+  group: pipeline-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+
+  # Assessment per environment. The environments differ in who they trust, so
+  # a verdict against dev says nothing about prod -- the same reason the
+  # application repos assess cost per environment.
+  assess:
+    needs: quality
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, qa, prod]
+    uses: ./.github/workflows/terraform-plan.yml
+    with:
+      environment: ${{ matrix.environment }}
+    secrets: inherit
+
+  report:
+    needs: assess
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verdict-*
+          path: verdicts
+          merge-multiple: true
+
+      - name: render the trust table
+        run: python3 .github/scripts/render_pr_table.py 'verdicts/*.json' --out pr-comment.md
+
+      - name: comment on the PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('pr-comment.md', 'utf8');
+            const marker = '### Account access assessment';
+            const { data: comments } = await github.rest.issues.listComments({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+            const mine = comments.find(c =>
+              c.user.type === 'Bot' && c.body.startsWith(marker));
+            const args = { owner: context.repo.owner, repo: context.repo.repo, body };
+            if (mine) {
+              await github.rest.issues.updateComment({ ...args, comment_id: mine.id });
+            } else {
+              await github.rest.issues.createComment({ ...args, issue_number: context.issue.number });
+            }
+
+  deploy:
+    needs: quality
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/terraform-apply.yml
+    with:
+      environment: ${{ inputs.environment || 'dev' }}
+    secrets: inherit

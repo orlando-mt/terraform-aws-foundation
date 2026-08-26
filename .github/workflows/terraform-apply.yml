@@ -1,0 +1,215 @@
+# Deploy: plan, then a human gate, then apply THAT plan.
+#
+# Structurally identical to the application repos, with one addition marked
+# below: a step that runs the bootstrap script before `terraform init`,
+# because the state bucket is not a Terraform resource in this repo.
+#
+# Two jobs on purpose. A GitHub environment gate blocks a job before any of
+# its steps run, so putting the gate on a job that also plans would ask the
+# reviewer to approve something they cannot see yet. Splitting it means:
+#
+#   plan   ->  produces tfplan and the access verdict, both published to the
+#              run summary. No gate.
+#   apply  ->  gated; bootstraps the bucket, then applies that tfplan verbatim
+#
+# `terraform apply tfplan` applies the saved plan, not a fresh one. If the
+# state moved between the two jobs, Terraform refuses with "saved plan is
+# stale" rather than silently applying something nobody reviewed.
+name: terraform-apply
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Account to deploy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  #  1. Plan and access check. No gate: this is what the approver reads.
+  # ---------------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: foundation-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TF_ENV: ${{ inputs.environment }}
+      AWS_ENABLED: ${{ vars.AWS_ENABLED }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+
+      - name: configure aws credentials
+        if: env.AWS_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: init
+        if: env.AWS_ENABLED == 'true'
+        run: terraform init -input=false -lock-timeout=5m -backend-config=backend/${{ env.TF_ENV }}.backend.hcl
+
+      - name: plan
+        if: env.AWS_ENABLED == 'true'
+        run: |
+          terraform plan -input=false -no-color -lock-timeout=5m \
+            -var-file=environments/${{ env.TF_ENV }}.tfvars \
+            -out=tfplan | tee plan.txt
+          terraform show -json tfplan > plan.json
+
+      - name: 'DRY RUN: init without backend'
+        if: env.AWS_ENABLED != 'true'
+        run: terraform init -backend=false -input=false
+
+      - name: 'DRY RUN: validate'
+        if: env.AWS_ENABLED != 'true'
+        run: terraform validate -no-color
+
+      - name: trust policy
+        run: |
+          python3 .github/scripts/check_trust_policy.py \
+            --environment "$TF_ENV" --out verdict-$TF_ENV.json
+
+      # Everything the apply job needs travels in one artifact. It must not
+      # recompute any of it -- recomputing is how the applied thing stops
+      # being the approved thing.
+      - name: upload the approved plan and its assessment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}-${{ github.run_id }}
+          path: |
+            tfplan
+            plan.txt
+            plan.json
+            verdict-${{ env.TF_ENV }}.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: job summary
+        if: always()
+        run: |
+          {
+            echo "### Deploy to \`$TF_ENV\` — awaiting approval"
+            echo
+            if [ -f "verdict-$TF_ENV.json" ]; then
+              python3 -c "
+          import json
+          v = json.load(open('verdict-$TF_ENV.json'))
+          print(f\"**Access: {v['verdict']}** · {len(v['repositories'])} repository(ies) trusted\")
+          print()
+          for role in ('plan', 'apply'):
+              for s in v['subjects'][role]: print(f'- \`{role}\` {s}')
+          "
+              echo
+            fi
+            if [ "$AWS_ENABLED" = "true" ] && [ -f plan.txt ]; then
+              echo "Approving the \`apply\` job applies exactly this plan."
+              echo
+              echo '<details><summary>terraform plan</summary>'
+              echo; echo '```hcl'; head -c 400000 plan.txt; echo '```'; echo
+              echo '</details>'
+            else
+              echo "**DRY RUN — nothing will be deployed.** \`AWS_ENABLED\` is not \`true\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  #  2. Apply. Gated by the GitHub environment.
+  # ---------------------------------------------------------------------------
+  apply:
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: aws-${{ inputs.environment }}
+    concurrency:
+      group: foundation-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TF_ENV: ${{ inputs.environment }}
+      AWS_ENABLED: ${{ vars.AWS_ENABLED }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+
+      - name: configure aws credentials
+        if: env.AWS_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: download the approved plan and its assessment
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: tfplan-${{ env.TF_ENV }}-${{ github.run_id }}
+
+      # =================================================================
+      #  THE ONE STEP THE APPLICATION REPOS DO NOT HAVE
+      #
+      #  The state bucket is the backend Terraform stores itself in, so it
+      #  cannot be a Terraform resource here. It is created imperatively,
+      #  before init, and Terraform is never told it exists -- which is also
+      #  what makes it impossible for a destroy in this repo to take out the
+      #  backend every other repository depends on.
+      #
+      #  Idempotent: after the first run it finds the bucket, skips creation
+      #  and re-applies the settings, so versioning switched off by hand comes
+      #  back on the next deploy.
+      # =================================================================
+      - name: bootstrap the state bucket
+        if: env.AWS_ENABLED == 'true'
+        run: ./scripts/bootstrap-state-bucket.sh "$TF_ENV"
+
+      - name: init
+        if: env.AWS_ENABLED == 'true'
+        run: terraform init -input=false -lock-timeout=5m -backend-config=backend/${{ env.TF_ENV }}.backend.hcl
+
+      # No -var-file: the values are already baked into the saved plan, and
+      # passing them again would silently re-plan.
+      - name: apply the approved plan
+        if: env.AWS_ENABLED == 'true'
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+
+      - name: role arns for the application repositories
+        if: env.AWS_ENABLED == 'true'
+        run: |
+          {
+            echo "### foundation applied · \`$TF_ENV\`"
+            echo
+            echo "Set these as secrets in every repository in \`trusted_repositories\`:"
+            echo
+            echo '```'
+            echo "AWS_PLAN_ROLE_ARN  = $(terraform output -raw terraform_plan_role_arn)"
+            echo "AWS_APPLY_ROLE_ARN = $(terraform output -raw terraform_apply_role_arn)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 'DRY RUN: nothing is applied'
+        if: env.AWS_ENABLED != 'true'
+        run: |
+          {
+            echo "### foundation · \`$TF_ENV\` — DRY RUN"
+            echo
+            echo "**Nothing was created. No AWS API call was made.**"
+            echo
+            echo "The steps this job would run:"
+            echo '```bash'
+            echo "./scripts/bootstrap-state-bucket.sh $TF_ENV"
+            echo "terraform init  -backend-config=backend/$TF_ENV.backend.hcl"
+            echo "terraform apply tfplan"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

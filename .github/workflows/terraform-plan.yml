@@ -1,0 +1,136 @@
+# Assessment of one account: what changes, and who it would let in. Called
+# once per environment from pipeline.yml.
+#
+# This plan is never applied. The plan that gets applied is produced by
+# terraform-apply.yml, in the same run as the apply.
+#
+# Two control points, and they need different things:
+#
+#   plan   needs credentials -- dry run without them
+#   trust  needs NOTHING: the subject lists are derived from the tfvars the
+#          same way locals.tf derives them
+#
+# That is why the access gate is fully live in a repository with no account
+# attached, which is the state this repo is in. It is the same split the
+# application repos have between the plan and the cost gate.
+name: terraform-plan
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Account to assess
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    env:
+      TF_ENV: ${{ inputs.environment }}
+      AWS_ENABLED: ${{ vars.AWS_ENABLED }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+
+      # -----------------------------------------------------------------
+      #  1. Plan
+      # -----------------------------------------------------------------
+
+      - name: configure aws credentials
+        if: env.AWS_ENABLED == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: init
+        if: env.AWS_ENABLED == 'true'
+        run: terraform init -input=false -lock-timeout=5m -backend-config=backend/${{ env.TF_ENV }}.backend.hcl
+
+      - name: plan
+        id: plan
+        if: env.AWS_ENABLED == 'true'
+        run: |
+          terraform plan -input=false -no-color -lock-timeout=5m \
+            -var-file=environments/${{ env.TF_ENV }}.tfvars \
+            -out=tfplan | tee plan.txt
+          terraform show -json tfplan > plan.json
+        continue-on-error: true
+
+      - name: 'DRY RUN: init without backend'
+        if: env.AWS_ENABLED != 'true'
+        run: terraform init -backend=false -input=false
+
+      - name: 'DRY RUN: validate'
+        if: env.AWS_ENABLED != 'true'
+        run: terraform validate -no-color
+
+      # -----------------------------------------------------------------
+      #  2. Access. This is the step that can refuse. No credentials.
+      # -----------------------------------------------------------------
+
+      - name: trust policy
+        run: |
+          python3 .github/scripts/check_trust_policy.py \
+            --environment "$TF_ENV" \
+            --out verdict-$TF_ENV.json \
+            ${OVERRIDE:+--override "$OVERRIDE"}
+        env:
+          # A blocked verdict is overridden only by a human putting the
+          # `trust-approved` label on the PR. Widening who can reach the
+          # account should cost a deliberate act, and leave a trace.
+          OVERRIDE: "${{ contains(github.event.pull_request.labels.*.name, 'trust-approved') && format('label trust-approved on PR {0}', github.event.pull_request.number) || '' }}"
+
+      - name: upload the verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verdict-${{ inputs.environment }}
+          path: verdict-${{ inputs.environment }}.json
+          retention-days: 7
+
+      # -----------------------------------------------------------------
+      #  Outcome
+      # -----------------------------------------------------------------
+
+      - name: job summary
+        if: always()
+        run: |
+          {
+            echo "### ${TF_ENV} — assessment"
+            echo
+            if [ -f "verdict-$TF_ENV.json" ]; then
+              python3 -c "
+          import json
+          v = json.load(open('verdict-$TF_ENV.json'))
+          print(f\"**Verdict: {v['verdict']}**\"); print()
+          for r in v['reasons']: print(f'- {r}')
+          print(); print('| role | subject |'); print('|---|---|')
+          for role in ('plan', 'apply'):
+              for s in v['subjects'][role]: print(f'| \`{role}\` | \`{s}\` |')
+          "
+              echo
+            fi
+            if [ "$AWS_ENABLED" = "true" ] && [ -f plan.txt ]; then
+              echo '<details><summary>terraform plan</summary>'
+              echo; echo '```hcl'; head -c 400000 plan.txt; echo '```'; echo
+              echo '</details>'
+            else
+              echo "_No plan was produced: \`AWS_ENABLED\` is not \`true\`, so this repo has"
+              echo "no credentials. The access control point still ran — the subject lists"
+              echo "come from the tfvars and need no account._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: fail if the plan failed
+        if: env.AWS_ENABLED == 'true' && steps.plan.outcome == 'failure'
+        run: exit 1

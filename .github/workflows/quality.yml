@@ -1,0 +1,60 @@
+# Static quality: no AWS credentials, so it runs identically whether or not
+# the account is wired up. It is the first gate of the pipeline.
+name: quality
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+
+      - run: terraform fmt -check -recursive
+
+      # -backend=false allows validation without touching S3 or credentials.
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate -no-color
+
+      - uses: terraform-linters/setup-tflint@v4
+      - run: tflint --init
+      - run: tflint --recursive --format compact
+
+      # The bootstrap script creates the backend every other repository
+      # depends on, so it is linted like the code it is.
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+      # The bucket name is written in three files that must agree. A mismatch
+      # surfaces as an opaque not-found at `terraform init`, not as an error
+      # anyone can read.
+      - name: state bucket name is consistent
+        run: python3 .github/scripts/check_consistency.py
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          config_file: .checkov.yml
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+          soft_fail: false
+
+      - name: publish findings
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov.sarif
